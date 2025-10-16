@@ -85,6 +85,22 @@ __version__ = '0.2.6.2'
 SIGNAL_ROW_ADDED = 'row_added'
 
 
+def _row_get(row, key):
+    """Helper to get values from SQLAlchemy Row objects in a version-compatible way"""
+    if hasattr(row, '_mapping'):
+        return row._mapping[key]
+    else:
+        return row[key]
+
+
+def _row_to_dict(row):
+    """Convert a SQLAlchemy Row to a dictionary"""
+    if hasattr(row, '_mapping'):
+        return dict(row._mapping)
+    else:
+        return dict(row)
+
+
 def _find_n_rows(self, estimate=False):
     self.n_rows = 0
     if estimate:
@@ -101,16 +117,17 @@ def _find_n_rows(self, estimate=False):
                 raise NotImplementedError(
                     "No approximation known for driver %s" %
                     self.db.engine.driver)
-            self.n_rows = self.db.conn.execute(qry).fetchone()[0]
+            self.n_rows = self.db.conn.execute(sa.text(qry)).fetchone()[0]
         except Exception as e:
             logging.debug("failed to get approximate rowcount for %s\n%s" %
                           (self.name, str(e)))
     if not self.n_rows:
-        self.n_rows = self.db.conn.execute(self.count()).fetchone()[0]
+        count_query = sa.select(sa.func.count()).select_from(self)
+        self.n_rows = self.db.conn.execute(count_query).fetchone()[0]
 
 
 def _random_row_func(self):
-    dialect = self.bind.engine.dialect.name
+    dialect = self.db.engine.dialect.name
     if 'mysql' in dialect or 'mssql' in dialect:
         return sa.sql.func.rand()
     elif 'oracle' in dialect:
@@ -128,7 +145,7 @@ def _random_row_gen_fn(self):
             n = self.target.n_rows_desired
             if self.n_rows > 1000:
                 fraction = n / float(self.n_rows)
-                qry = sa.sql.select([self, ]).where(self.random_row_func() <
+                qry = sa.sql.select(self).where(self.random_row_func() <
                                                     fraction)
                 results = self.db.conn.execute(qry).fetchall()
                 # we may stop wanting rows at any point, so shuffle them so as not to
@@ -137,7 +154,7 @@ def _random_row_gen_fn(self):
                 for row in results:
                     yield row
             else:
-                qry = sa.sql.select([self, ]).order_by(self.random_row_func(
+                qry = sa.sql.select(self).order_by(self.random_row_func(
                 )).limit(n)
                 for row in self.db.conn.execute(qry):
                     yield row
@@ -156,22 +173,26 @@ def _next_row(self):
 
 
 def _filtered_by(self, **kw):
-    slct = sa.sql.select([self, ])
+    slct = sa.sql.select(self)
     slct = slct.where(sa.sql.and_((self.c[k] == v) for (k, v) in kw.items()))
     return slct
 
 
 def _pk_val(self, row):
     if self.pk:
-        return row[self.pk[0]]
+        return _row_get(row, self.pk[0])
     else:
         return None
 
 
 def _by_pk(self, pk):
-    pk_name = self.db.inspector.get_primary_keys(self.name, self.schema)[0]
-    slct = self.filtered_by(**{pk_name: pk})
-    return self.db.conn.execute(slct).fetchone()
+    pk_constraint = self.db.inspector.get_pk_constraint(self.name, self.schema)
+    pk_columns = pk_constraint.get('constrained_columns', []) if pk_constraint else []
+    if pk_columns:
+        pk_name = pk_columns[0]
+        slct = self.filtered_by(**{pk_name: pk})
+        return self.db.conn.execute(slct).fetchone()
+    return None
 
 
 def _completeness_score(self):
@@ -192,7 +213,7 @@ def _completeness_score(self):
             return 1 + (n_rows or 1) - (n_rows_desired or 1)
     result = 0 - (requested / (n_rows or 1)) - required
     if not self.required:  # anything in `required` queue disqualifies
-        result += (n_rows / (n_rows_desired or 1))**0.33
+        result += abs(n_rows / (n_rows_desired or 1))**0.33
     return result
 
 
@@ -222,14 +243,13 @@ class Db(object):
         self.sqla_conn = sqla_conn
         self.schemas = schemas
         self.engine = sa.create_engine(sqla_conn)
-        self.inspector = Inspector(bind=self.engine)
+        self.inspector = sa.inspect(self.engine)
         self.conn = self.engine.connect()
         self.tables = OrderedDict()
 
         for schema in self.schemas:
-            meta = sa.MetaData(
-                bind=self.engine)  # excised schema=schema to prevent errors
-            meta.reflect(schema=schema)
+            meta = sa.MetaData()  # excised schema=schema to prevent errors
+            meta.reflect(bind=self.engine, schema=schema)
             for tbl in meta.sorted_tables:
                 if args.tables and not _table_matches_any_pattern(
                         tbl.schema, tbl.name, self.args.tables):
@@ -247,8 +267,9 @@ class Db(object):
                 tbl.random_row_func = types.MethodType(_random_row_func, tbl)
                 tbl.fks = self.inspector.get_foreign_keys(tbl.name,
                                                           schema=tbl.schema)
-                tbl.pk = self.inspector.get_primary_keys(tbl.name,
-                                                         schema=tbl.schema)
+                pk_constraint = self.inspector.get_pk_constraint(tbl.name,
+                                                                 schema=tbl.schema)
+                tbl.pk = pk_constraint.get('constrained_columns', []) if pk_constraint else []
                 if not tbl.pk:
                     tbl.pk = [
                         d['name']
@@ -328,7 +349,7 @@ class Db(object):
         logging.debug('create_row_in %s:%s ' %
                       (target.name, target.pk_val(source_row)))
 
-        pks = hashable((source_row[key] for key in target.pk))
+        pks = hashable((_row_get(source_row, key) for key in target.pk))
         row_exists = pks in target.pending or pks in target.done
         logging.debug("Row exists? %s" % str(row_exists))
         if row_exists and not prioritized:
@@ -339,13 +360,13 @@ class Db(object):
             for fk in target.fks:
                 target_parent = target_db.tables[(fk['referred_schema'], fk[
                     'referred_table'])]
-                slct = sa.sql.select([target_parent, ])
+                slct = sa.sql.select(target_parent)
                 any_non_null_key_columns = False
                 for (parent_col, child_col) in zip(fk['referred_columns'],
                                                    fk['constrained_columns']):
                     slct = slct.where(target_parent.c[parent_col] ==
-                                      source_row[child_col])
-                    if source_row[child_col] is not None:
+                                      _row_get(source_row, child_col))
+                    if _row_get(source_row, child_col) is not None:
                         any_non_null_key_columns = True
                         break
                 if any_non_null_key_columns:
@@ -359,14 +380,14 @@ class Db(object):
             for constraint in target.constraints:
                 target_referred = target_db.tables[(constraint[
                     'referred_schema'], constraint['referred_table'])]
-                slct = sa.sql.select([target_referred, ])
+                slct = sa.sql.select(target_referred)
                 any_non_null_key_columns = False
                 for (referred_col, constrained_col) in zip(
                         constraint['referred_columns'],
                         constraint['constrained_columns']):
                     slct = slct.where(target_referred.c[referred_col] ==
-                                      source_row[constrained_col])
-                    if source_row[constrained_col] is not None:
+                                      _row_get(source_row, constrained_col))
+                    if _row_get(source_row, constrained_col) is not None:
                         any_non_null_key_columns = True
                         break
                 if any_non_null_key_columns:
@@ -378,7 +399,7 @@ class Db(object):
                             self.create_row_in(source_referred_row, target_db,
                                                target_referred)
 
-            pks = hashable((source_row[key] for key in target.pk))
+            pks = hashable((_row_get(source_row, key) for key in target.pk))
             target.n_rows += 1
 
             if self.args.buffer == 0:
@@ -394,10 +415,10 @@ class Db(object):
         for child_fk in target.child_fks:
             child = self.tables[(child_fk['constrained_schema'], child_fk[
                 'constrained_table'])]
-            slct = sa.sql.select([child])
+            slct = sa.sql.select(child)
             for (child_col, this_col) in zip(child_fk['constrained_columns'],
                                              child_fk['referred_columns']):
-                slct = slct.where(child.c[child_col] == source_row[this_col])
+                slct = slct.where(child.c[child_col] == _row_get(source_row, this_col))
             if not prioritized:
                 slct = slct.limit(self.args.children)
             for (n, desired_row) in enumerate(self.conn.execute(slct)):
@@ -416,14 +437,14 @@ class Db(object):
             self.tables.values(), 0)
 
     def insert_one(self, table, pk, values):
-        self.conn.execute(table.insert(), values)
+        self.conn.execute(table.insert(), _row_to_dict(values))
         table.done.add(pk)
 
     def flush(self):
         for table in self.tables.values():
             if not table.pending:
                 continue
-            self.conn.execute(table.insert(), list(table.pending.values()))
+            self.conn.execute(table.insert(), [_row_to_dict(row) for row in table.pending.values()])
             table.done = table.done.union(table.pending.keys())
             table.pending = dict()
 
@@ -494,18 +515,18 @@ def update_sequences(source, target, schemas, tables, exclude_tables):
              JOIN pg_namespace n ON (n.oid=t.relnamespace)
              WHERE s.relkind='S' AND d.deptype='a'"""
 
-    for (qry, qual_name, schema, table) in list(source.conn.execute(qry)):
+    for (qry, qual_name, schema, table) in list(source.conn.execute(sa.text(qry))):
         if schema not in schemas:
             continue
         if tables and not _table_matches_any_pattern(schema, table, tables):
             continue
         if _table_matches_any_pattern(schema, table, exclude_tables):
             continue
-        (lastval, ) = source.conn.execute(qry).first()
+        (lastval, ) = source.conn.execute(sa.text(qry)).first()
         nextval = int(lastval) + 1
         updater = "ALTER SEQUENCE %s RESTART WITH %s;" % (qual_name, nextval)
-        target.conn.execute(updater)
-    target.conn.execute('commit')
+        target.conn.execute(sa.text(updater))
+    target.conn.execute(sa.text('commit'))
 
 
 def fraction(n):
