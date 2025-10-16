@@ -533,16 +533,19 @@ def loglevel(raw):
 argparser = argparse.ArgumentParser(
     description='Generate consistent subset of a database')
 argparser.add_argument('source',
-                       help='SQLAlchemy connection string for data origin',
-                       type=str)
+                       help='SQLAlchemy connection string for data origin (e.g., postgresql://user:pass@localhost/bigdb)',
+                       type=str,
+                       metavar='SOURCE')
 argparser.add_argument(
     'dest',
-    help='SQLAlchemy connection string for data destination',
-    type=str)
+    help='SQLAlchemy connection string for data destination (e.g., postgresql://user:pass@localhost/smalldb)',
+    type=str,
+    metavar='DEST')
 argparser.add_argument(
     'fraction',
-    help='Proportion of rows to create in dest (0.0 to 1.0)',
-    type=fraction)
+    help='Proportion of rows to create in dest, between 0.0 and 1.0 (e.g., 0.05 for 5%% of rows)',
+    type=fraction,
+    metavar='FRACTION')
 argparser.add_argument(
     '-l',
     '--logarithmic',
